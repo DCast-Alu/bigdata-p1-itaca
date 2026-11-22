@@ -104,6 +104,43 @@ def conectar() -> Database:
     return cliente[BASE_DATOS]
 
 
+def configurar_logging() -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)-7s %(message)s",
+                        datefmt="%H:%M:%S")
+
+
+def ejecutar_con_mongo(tarea: Callable[[Database], bool],
+                       log: logging.Logger) -> int:
+    """Conecta, ejecuta ``tarea(db)`` y traduce los fallos típicos a mensajes claros.
+
+    Lo usan los scripts de modelado y verificación. Devuelve el código de
+    salida: 0 si la tarea termina bien, 1 si falla o no pasa su validación y
+    130 si el usuario interrumpe con Ctrl+C.
+    """
+    try:
+        return 0 if tarea(conectar()) else 1
+    except RuntimeError as exc:          # conexión: el mensaje ya explica la causa
+        log.error("%s", exc)
+    except ConnectionFailure as exc:
+        log.error("Se ha perdido la conexión con MongoDB: %s. Vuelve a ejecutar "
+                  "el script cuando esté disponible", exc)
+    except DuplicateKeyError as exc:
+        log.error("No se puede crear un índice único: hay valores duplicados (%s)",
+                  exc.details.get("keyValue") if exc.details else exc)
+    except PyMongoError as exc:
+        log.error("Error de MongoDB: %s", exc)
+    except KeyboardInterrupt:
+        log.warning("Interrumpido por el usuario: vuelve a ejecutar el script")
+        return 130
+    return 1
+
+
+def colecciones_vacias(db: Database, colecciones: List[str]) -> List[str]:
+    """Las colecciones de la lista que no existen o no tienen documentos."""
+    return [c for c in colecciones if db[c].estimated_document_count() == 0]
+
+
 # --- Lectura de raw ----------------------------------------------------------
 
 def ruta_legible(ruta: Path) -> str:
@@ -273,7 +310,8 @@ def cargar_cursos(db: Database, cursos: List[Path]) -> int:
 # El enunciado pide (nia, anyo) único en alumnos, pero es imposible con los
 # datos: un alumno puede tener en el mismo año matrículas de baja ("B") junto a
 # la activa ("M"), e incluso dos activas en cursos distintos. Se garantiza una
-# sola matrícula ACTIVA por alumno, año y curso con un índice único parcial.
+# sola matrícula ACTIVA por alumno, año y curso con un índice único parcial, y
+# se mantiene (nia, anyo) sin unique para las búsquedas por alumno.
 INDICES = [
     ("calificaciones",
      [("curso", ASCENDING), ("anyo", ASCENDING), ("evaluacion", ASCENDING)], {}),
@@ -282,6 +320,10 @@ INDICES = [
      [("nia", ASCENDING), ("anyo", ASCENDING), ("curso", ASCENDING)],
      {"unique": True, "name": "nia_anyo_curso_activa",
       "partialFilterExpression": {"estado_matricula": "M"}}),
+    # El (nia, anyo) del enunciado, sin unique: lo usa el $lookup de
+    # calificaciones a alumnos (grupo del alumno), que no filtra por estado y
+    # por eso no puede apoyarse en el índice parcial.
+    ("alumnos", [("nia", ASCENDING), ("anyo", ASCENDING)], {}),
     ("contenidos",
      [("modulo", ASCENDING), ("anyo", ASCENDING), ("curso", ASCENDING)],
      {"unique": True}),
@@ -313,9 +355,7 @@ def crear_indices(db: Database) -> int:
 # --- Programa principal --------------------------------------------------------
 
 def main() -> int:
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)-7s %(message)s",
-                        datefmt="%H:%M:%S")
+    configurar_logging()
     filtro = set(sys.argv[1:])
 
     if not DIRECTORIO_RAW.is_dir():

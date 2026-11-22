@@ -5,7 +5,7 @@
 Este proyecto ingesta los datos académicos de ITACA (alumnado, cursos, módulos y calificaciones) a partir de sus exportaciones XML. Los deja anonimizados en la zona `raw` del proyecto para procesarlos y visualizarlos en los bloques siguientes.
 
 - **Bloque 1:** ingesta de los XML a JSON anonimizado. Está escrita en Python y solo usa la biblioteca estándar (`xml.etree.ElementTree`, `json`, `hashlib` y `logging`).
-- **Bloque 2:** carga de la zona raw en MongoDB y construcción de un modelo documental mixto, pensado para los indicadores del dashboard. Usa `pymongo`.
+- **Bloque 2:** carga de la zona raw en MongoDB y construcción de un modelo documental mixto, pensado para los indicadores del dashboard (apartado 04 «Modelado en MongoDB» y parte A de la práctica «Carga en MongoDB e InfluxDB»). Usa `pymongo`.
 
 ## Arquitectura
 
@@ -15,9 +15,13 @@ graph LR
     B --> C["Zona raw<br/>data/raw/&lt;curso&gt;/&lt;tabla&gt;_&lt;fecha&gt;.json"]
     C --> D["Carga (Bloque 2)<br/>etl/cargar_mongodb.py"]
     D --> E[("MongoDB · base itaca<br/>alumnos · calificaciones<br/>contenidos · cursos")]
-    E --> F["Modelado (Bloque 2)<br/>etl/modelar_mongodb.py"]
-    F --> G[("cursos_planos<br/>modulos")]
-    G --> H[Procesamiento / indicadores]
+    E --> F1["7.1 · etl/aplanar_cursos.py"]
+    F1 --> G1[("cursos_planos")]
+    G1 --> F2["7.2 · etl/modulos_con_curso.py"]
+    E --> F2
+    F2 --> G2[("modulos")]
+    G2 --> V["Verificación<br/>etl/verificar_mongodb.py"]
+    G2 --> H[Procesamiento / indicadores]
     H --> I[Dashboard]
 ```
 
@@ -115,9 +119,11 @@ Se aplica a `alumnos.NIA` y a `calificaciones.alumno` con la misma función, y e
    ```bash
    python ingesta/ingesta_itaca_xml.py   # Bloque 1: XML → data/raw
    python etl/cargar_mongodb.py          # raw → alumnos, calificaciones, contenidos, cursos
-   python etl/modelar_mongodb.py         # 7.1 cursos_planos → 7.2 modulos
+   python etl/aplanar_cursos.py          # 7.1 → cursos_planos
+   python etl/modulos_con_curso.py       # 7.2 → modulos (+ validación del cruce con calificaciones)
+   python etl/verificar_mongodb.py       # verificación de la práctica (no modifica nada)
    ```
-   `cargar_mongodb.py` acepta una lista de cursos (`python etl/cargar_mongodb.py 2025-26`). Los dos scripts vacían y regeneran sus colecciones, así que se pueden repetir sin duplicar datos.
+   `cargar_mongodb.py` acepta una lista de cursos (`python etl/cargar_mongodb.py 2025-26`) y `verificar_mongodb.py` un año (`--anyo 2024`). Los scripts vacían y regeneran sus colecciones, así que se pueden repetir sin duplicar datos. Si se ejecutan en otro orden, avisan de qué hay que lanzar antes.
 
 ### Modelo de datos
 
@@ -159,14 +165,14 @@ erDiagram
 
 | Colección | Origen | Documentos | Índices |
 |---|---|---:|---|
-| `alumnos` | `cargar_alumnos()` | 7 193 | `(nia, anyo, curso)` único y parcial (solo `estado_matricula: "M"`) |
+| `alumnos` | `cargar_alumnos()` | 7 193 | `(nia, anyo, curso)` único y parcial (solo `estado_matricula: "M"`); `(nia, anyo)` |
 | `calificaciones` | `cargar_calificaciones()` | 106 814 | `(curso, anyo, evaluacion)` y `nia` |
 | `contenidos` | `cargar_contenidos()` | 1 688 | `(modulo, anyo, curso)` único |
 | `cursos` | `cargar_cursos()` | 413 | `(codigo, anyo)` único |
-| `cursos_planos` | `aplanar_cursos()` (7.1) | 203 | — (colección intermedia) |
-| `modulos` | `crear_modulos()` (7.2) | 1 688 | `(modulo, anyo, curso)` único |
+| `cursos_planos` | `etl/aplanar_cursos.py` (7.1) | 203 | — (colección intermedia) |
+| `modulos` | `etl/modulos_con_curso.py` (7.2) | 1 688 | `(modulo, anyo, curso)` único |
 
-`contenidos`, `cursos` y `cursos_planos` son colecciones de trabajo a partir de las que se construye `modulos`. El modelo final para los indicadores son `alumnos`, `calificaciones` y `modulos`.
+`contenidos`, `cursos` y `cursos_planos` son colecciones de trabajo a partir de las que se construye `modulos`. El modelo final para los indicadores son **tres colecciones: `alumnos`, `calificaciones` y `modulos`** (las «3 colecciones» de la práctica).
 
 Transformaciones de la carga respecto a raw:
 
@@ -175,11 +181,27 @@ Transformaciones de la carga respecto a raw:
 - `evaluacion` `"01"`/`"02"` → `"1ª"`/`"2ª"`, como en los ejemplos del enunciado. Los demás códigos de ITACA (FI, EX…) se dejan igual.
 - En `alumnos` no hay `fecha_nac` ni ningún otro dato personal, aunque aparezca en el ejemplo del enunciado: esos campos nunca llegan a raw (ver Bloque 1).
 
+### Índices y su justificación
+
+Cada índice responde a una consulta concreta del modelo o a una regla de integridad. Todos se crean en `cargar_mongodb.py`, menos el de `modulos`, que crea `modulos_con_curso.py` al generar la colección. `verificar_mongodb.py` comprueba que existen.
+
+| Colección | Índice | Tipo | Para qué |
+|---|---|---|---|
+| `calificaciones` | `(curso, anyo, evaluacion)` | compuesto | Los indicadores filtran por curso, año y evaluación (por ejemplo, los suspensos de la 1ª evaluación de un curso). El orden permite usar también solo `curso` o `curso + anyo`. Comprobado con `explain()`: la consulta de verificación por curso y año lo usa (`IXSCAN` sobre `curso_1_anyo_1_evaluacion_1`) |
+| `calificaciones` | `nia` | simple | Búsquedas de las notas de un alumno y cruces por alumno |
+| `alumnos` | `(nia, anyo, curso)` con `estado_matricula: "M"` | único y parcial | **Integridad:** como mucho una matrícula activa por alumno, año y curso (ver «Adaptaciones») |
+| `alumnos` | `(nia, anyo)` | compuesto | El del enunciado, sin `unique`. Lo usa el `$lookup` de `calificaciones` a `alumnos` para sacar el grupo, que no filtra por estado y no puede apoyarse en el índice parcial. Con él, la nota media por grupo pasa de unos 15 s a menos de 1 s |
+| `contenidos` | `(modulo, anyo, curso)` | único | Integridad: un contenido por módulo, curso y año. Es el del enunciado |
+| `modulos` | `(modulo, anyo, curso)` | único | Integridad y rendimiento del cruce `calificaciones` → `modulos` por esos tres campos |
+| `cursos` | `(codigo, anyo)` | único | Integridad del catálogo. Lo usan los `$lookup` `padre` → `codigo` del aplanado |
+
+El enunciado tiene una incoherencia: el apartado 04 define el índice único sobre `contenidos` y la práctica de la página 10 lo pide sobre `modulos`. Se crean los dos.
+
 ### Aplanado de cursos (7.1) y modelo mixto (7.2)
 
-En `cursos` cada nodo apunta a su padre (`padre` → `codigo`): **Familia > Grado > Ciclo > Primero/Segundo**. `aplanar_cursos()` usa la agregación del enunciado: parte de los cursos Primero/Segundo y sube de abajo arriba con tres `$lookup` de la colección sobre sí misma. Cada `$lookup` devuelve un array, que el `$unwind` convierte en objeto. El resultado va a `cursos_planos` con `$out`.
+En `cursos` cada nodo apunta a su padre (`padre` → `codigo`): **Familia > Grado > Ciclo > Primero/Segundo**. `etl/aplanar_cursos.py` usa la agregación del enunciado: parte de los cursos Primero/Segundo y sube de abajo arriba con tres `$lookup` de la colección sobre sí misma. Cada `$lookup` devuelve un array, que el `$unwind` convierte en objeto. El resultado va a `cursos_planos` con `$out`.
 
-`crear_modulos()` parte de `contenidos` y, con un `$lookup` de dos campos más `$unwind` y `$replaceRoot`/`$mergeObjects`, embebe en cada módulo los datos de su curso aplanado. Después calcula `turno` y guarda el resultado en `modulos` con `$out`. Ejemplo de documento:
+`etl/modulos_con_curso.py` parte de `contenidos` y, con un `$lookup` de dos campos más `$unwind` y `$replaceRoot`/`$mergeObjects`, embebe en cada módulo los datos de su curso aplanado. Después calcula `turno` y guarda el resultado en `modulos` con `$out`. Ejemplo de documento:
 
 ```json
 {
@@ -199,11 +221,13 @@ El código del enunciado es una plantilla. Estos son los cambios y su motivo:
 | Enunciado | Implementación | Motivo |
 |---|---|---|
 | Un solo curso académico | Los cinco (`anyo` de `"2021"` a `"2025"`), con `anyo` también en `cursos_planos` | Permite comparar años en el dashboard. Los códigos de curso no se repiten entre años |
-| Índice único `alumnos (nia, anyo)` | Único y **parcial** `(nia, anyo, curso)` con `estado_matricula: "M"` | El índice del enunciado es imposible con los datos reales: 114 alumnos tienen varias matrículas en el mismo año (normalmente una de baja, `B`, junto a la activa), y 7 de ellos tienen dos matrículas activas en cursos distintos. Así se conservan todas las matrículas y se garantiza que no haya dos **activas** por alumno, año y curso |
+| Índice único `alumnos (nia, anyo)` | Único y **parcial** `(nia, anyo, curso)` con `estado_matricula: "M"`, más `(nia, anyo)` sin `unique` | El índice del enunciado es imposible con los datos reales: 114 alumnos tienen varias matrículas en el mismo año (normalmente una de baja, `B`, junto a la activa), y 7 de ellos tienen dos matrículas activas en cursos distintos. Así se conservan todas las matrículas y se garantiza que no haya dos **activas** por alumno, año y curso |
 | Lookup 7.2 por `curso` + `grado = ensenanza` | Por `curso` + `anyo` | `grado` es un nombre (`"GRADO MEDIO"`) y `ensenanza` un código (`"5"`, igual en todos los ciclos): nunca coinciden y el lookup no encontraría nada. Se mantiene la forma (`let` con dos campos, `$unwind`, `$replaceRoot`/`$mergeObjects`) |
 | `turno` en `modulos` | Array calculado con los turnos de las matrículas activas del curso | Ver el apartado siguiente |
 | `fecha_nac` en `alumnos` | No se carga | Es un dato personal (corrección de la P1) |
 | Credenciales en el código | `.env` | No subir contraseñas a Git |
+| `db.calificaciones.find({curso: "2ºDAM"})` | El curso se resuelve en `cursos_planos` (ciclo «Desarrollo de Aplicaciones Multiplataforma», `primseg: "Segundo"`) y se buscan sus calificaciones por código | En ITACA `curso` es un código numérico (`"3306169702"`) y no existe ningún `"2ºDAM"`; la abreviatura es un genérico `2CFS`. En 2025 hay además dos cursos de 2º DAM (el normal y el LFP). Ver «Verificación» |
+| Ficheros `modulos_2026-07-15.json`… | Los `<tabla>_<fecha>.json` del Bloque 1 (el más reciente de cada curso) | La P1 genera `contenidos`, no `modulos`, y la fecha la pone la ingesta |
 
 **El campo `turno`.** Un módulo no tiene turno propio: lo tiene el grupo, y el mismo curso se imparte a la vez en grupos diurnos y semipresenciales (61 de los 169 cursos con alumnos activos). Ni `contenidos` ni `cursos` traen el turno, y la P1 no ingesta `grupos`. La solución es calcularlo en el propio pipeline de `modulos`: un `$lookup` a `alumnos` por `curso + anyo` con `estado_matricula: "M"`, los turnos distintos y su traducción (`D` → `"Diurno"`, `S` → `"Semipresencial"`, como confirman los nombres de los grupos «… SEMI»). El turno del alumno coincide con el de su grupo en 7 137 de 7 139 casos. Resultado:
 
@@ -223,11 +247,10 @@ Los vacíos se dejan como `[]`, sin inventar un valor.
 
 ### Validación y tolerancia a errores
 
-`modelar_mongodb.py` valida cada paso antes de seguir con el siguiente:
+Cada script de modelado valida su resultado antes de terminar:
 
-1. `cursos_planos` tiene un documento por cada curso Primero/Segundo (203). Un `$unwind` descarta sin avisar los cursos a los que les falta un nivel de la jerarquía, y así no pasa desapercibido.
-2. `modulos` tiene un documento por cada contenido (1 688) y ninguno se queda sin datos de curso.
-3. Cada una de las 106 814 calificaciones encuentra exactamente un módulo por `modulo + anyo + curso`. Es el cruce que usarán los indicadores.
+1. `aplanar_cursos.py`: `cursos_planos` tiene un documento por cada curso Primero/Segundo (203). Un `$unwind` descarta sin avisar los cursos a los que les falta un nivel de la jerarquía, y así no pasa desapercibido.
+2. `modulos_con_curso.py`: `modulos` tiene un documento por cada contenido (1 688) y ninguno se queda sin datos de curso. Además, cada una de las 106 814 calificaciones encuentra exactamente un módulo por `modulo + anyo + curso`, que es el cruce que usarán los indicadores.
 
 Los scripts se probaron provocando los fallos típicos (sobre una copia de raw y una base de pruebas):
 
@@ -237,10 +260,24 @@ Los scripts se probaron provocando los fallos típicos (sobre una copia de raw y
 | Fichero raw ausente o JSON corrupto | Se registra cuál falla y la carga sigue con el resto de ficheros |
 | Registro incompleto dentro de un JSON | Se descarta solo ese registro, con aviso, y se carga el resto del fichero |
 | Valores duplicados en un índice único | Se indica qué clave choca y se crean los demás índices |
-| Carga incompleta antes de modelar | La validación lo detecta (p. ej. «265 módulos no tienen datos de curso») y el modelado se detiene: cada paso depende del anterior. Como `$out` reemplaza la colección de forma atómica, si una agregación falla se conserva la versión anterior |
+| Carga incompleta antes de modelar | La validación lo detecta (p. ej. «265 módulos no tienen datos de curso») y el script se detiene. Como `$out` reemplaza la colección de forma atómica, si una agregación falla se conserva la versión anterior |
+| Scripts en otro orden (p. ej. `modulos_con_curso.py` sin `cursos_planos`) | Avisa de qué script hay que ejecutar antes y termina con código 1 |
 | Pérdida de conexión o Ctrl+C a mitad | Mensaje indicando que hay que volver a ejecutar el script |
 
-Todos los mensajes van por `logging`. Los scripts terminan con código 0 si todo fue bien y 1 si hubo cualquier error.
+Todos los mensajes van por `logging`. Los scripts terminan con código 0 si todo fue bien, 1 si hubo cualquier error y 130 si se interrumpen con Ctrl+C. La gestión de errores de conexión está en una sola función (`ejecutar_con_mongo()` de `cargar_mongodb.py`), que comparten los cuatro scripts.
+
+### Verificación (práctica «Carga en MongoDB e InfluxDB», paso 4)
+
+`etl/verificar_mongodb.py` hace las comprobaciones que pide la práctica, sin modificar la base:
+
+| Comprobación | Resultado (2025) |
+|---|---|
+| Nº de documentos por colección = registros ingestados en el Bloque 1 | ✅ alumnos 7 193, calificaciones 106 814, contenidos 1 688, `modulos` 1 688 (uno por contenido), cursos 413 |
+| Calificaciones de 2º DAM (equivalente a `find({curso: "2ºDAM"}).limit(5)`) | ✅ 2 cursos (normal y LFP), 478 calificaciones, primeras 5 mostradas; la consulta usa el índice `curso_1_anyo_1_evaluacion_1` |
+| Nota media por grupo en la 2ª evaluación (agregación del apartado 04) | ✅ se ejecuta sin errores: 53 grupos |
+| Índices del modelo | ✅ los 7 índices existen |
+
+La agregación de nota media por grupo cruza `calificaciones` con `alumnos` por `nia + anyo`, no por curso: 1 992 calificaciones son de un curso en el que el alumno no tiene matrícula ese año (por ejemplo, módulos pendientes de 1º). Si el alumno tiene varias matrículas ese año, se toma la activa.
 
 ## Bitácora de prácticas
 
@@ -295,29 +332,42 @@ Ejemplo de registro de `alumnos` (NIA anonimizado, sin datos personales):
 - **Un JSON por tabla y por curso**, con la fecha de ingesta en el nombre del fichero.
 - **Incidencia en los datos de origen:** en 2023-24 hay 188 calificaciones (de 9 alumnos) cuyo alumno no aparece en `alumnos.xml`. Se mantienen en `raw`, que debe reflejar la fuente tal cual, y el script lo avisa con un *warning*. Se tratarán en la fase de procesamiento.
 
-### Bloque 2 · Modelado en MongoDB (Proyecto 1)
+### Bloque 2 · Modelado y carga en MongoDB (apartado 04 y práctica «Carga en MongoDB e InfluxDB», parte A)
 
 **Proceso seguido**
 
 1. Docker con MongoDB 7 y mongo-express (`docker-compose.yml`), con la contraseña en `.env`.
 2. Análisis de los datos para elegir el modelo: la jerarquía de cursos está completa en los cinco años, todos los contenidos cuelgan de un curso Primero/Segundo y los códigos de curso no se repiten entre años. Al revisar los datos aparecieron los problemas del índice de `alumnos` y del `turno`, que se consultaron con el profesor.
 3. `etl/cargar_mongodb.py`: carga de raw con las funciones del enunciado (`cargar_contenidos()`, `cargar_alumnos()`, `cargar_calificaciones()`) y `cargar_cursos()`, más los índices.
-4. `etl/modelar_mongodb.py`: aplanado de cursos (7.1), modelo mixto `modulos` (7.2) y validación del cruce con `calificaciones`.
-5. Pruebas de robustez provocando los fallos típicos (ver «Validación y tolerancia a errores»).
+4. `etl/aplanar_cursos.py` (7.1) y `etl/modulos_con_curso.py` (7.2), con los nombres de los entregables de la práctica, y validación del cruce con `calificaciones`.
+5. `etl/verificar_mongodb.py`: verificación del paso 4 de la práctica y justificación de los índices.
+6. Pruebas de robustez provocando los fallos típicos (ver «Validación y tolerancia a errores»).
 
 **Resultado de la carga** (cinco cursos, 0 errores):
 
 ![Salida de etl/cargar_mongodb.py](docs/img/b2-carga-mongodb.png)
 
-**Resultado del modelado:** 203 cursos aplanados, 1 688 módulos con el curso embebido, el reparto de turnos y las 106 814 calificaciones cruzadas con su módulo:
+**Aplanado de cursos (7.1):** 203 cursos Primero/Segundo con su ciclo, grado y familia:
 
-![Salida de etl/modelar_mongodb.py](docs/img/b2-modelado-mongodb.png)
+![Salida de etl/aplanar_cursos.py](docs/img/b2-aplanar-cursos.png)
+
+**Modelo mixto (7.2):** 1 688 módulos con el curso embebido, el reparto de turnos y las 106 814 calificaciones cruzadas con su módulo:
+
+![Salida de etl/modulos_con_curso.py](docs/img/b2-modulos-con-curso.png)
+
+**Verificación de la práctica:** recuentos, calificaciones de 2º DAM con el índice que usa, nota media por grupo e índices:
+
+![Salida de etl/verificar_mongodb.py](docs/img/b2-verificacion.png)
+
+**Calificaciones de 2º DAM en mongo-express**, la consulta de verificación con datos:
+
+![Calificaciones de 2º DAM en mongo-express](docs/img/b2-verificacion-mongo-express.png)
 
 **Documento de `modulos` en mongo-express**, con los datos del curso embebidos y `turno` como array:
 
 ![Documento de modulos en mongo-express](docs/img/b2-modulos.png)
 
-**Índice único parcial de `alumnos`** (`db.alumnos.getIndexes()` en mongosh). Se probó que rechaza una segunda matrícula activa del mismo alumno, año y curso, y que admite una de baja:
+**Índices de `alumnos`** (`db.alumnos.getIndexes()` en mongosh): el único parcial y el `(nia, anyo)`. Se probó que el parcial rechaza una segunda matrícula activa del mismo alumno, año y curso, y que admite una de baja:
 
 ![Índices de alumnos](docs/img/b2-indices.png)
 
@@ -327,7 +377,8 @@ Ejemplo de registro de `alumnos` (NIA anonimizado, sin datos personales):
 - **Índice de `alumnos` único y parcial** sobre las matrículas activas, en lugar del `(nia, anyo)` único del enunciado, que los datos no permiten. El profesor dejó elegir la solución; se escogió la que conserva todas las matrículas (también las bajas, útiles para la limpieza de datos) y a la vez garantiza la unicidad de las activas.
 - **`turno` como array calculado en Mongo.** El profesor lo planteó como una complicación puesta adrede para resolverla nosotros. Ver «El campo `turno`».
 - **Lookup 7.2 por `curso + anyo`**, porque el del enunciado compara campos de distinto tipo.
-- **Un script para la carga y otro para el modelado**: la carga es el `etl/cargar_mongodb.py` del enunciado y el modelado agrupa el 7.1 y el 7.2, que forman un mismo flujo (`modulos` necesita `cursos_planos`).
+- **Un script por entregable**, con los nombres de la práctica: `cargar_mongodb.py`, `aplanar_cursos.py` y `modulos_con_curso.py`, más `verificar_mongodb.py` para la verificación. En una primera versión el 7.1 y el 7.2 iban juntos; se separaron para seguir la lista de entregables.
+- **Índice `(nia, anyo)` además del parcial**, porque el cruce de calificaciones con alumnos lo necesita (ver «Índices y su justificación»).
 
 **Dudas abiertas** (consultadas con el profesor, sin respuesta todavía). No afectan al modelo, pero sí a los indicadores:
 
