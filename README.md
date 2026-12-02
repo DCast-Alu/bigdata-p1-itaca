@@ -6,6 +6,7 @@ Este proyecto ingesta los datos académicos de ITACA (alumnado, cursos, módulos
 
 - **Bloque 1:** ingesta de los XML a JSON anonimizado. Está escrita en Python y solo usa la biblioteca estándar (`xml.etree.ElementTree`, `json`, `hashlib` y `logging`).
 - **Bloque 2:** carga de la zona raw en MongoDB y construcción de un modelo documental mixto, pensado para los indicadores del dashboard (apartado 04 «Modelado en MongoDB» y parte A de la práctica «Carga en MongoDB e InfluxDB»). Usa `pymongo`.
+- **Bloque 3:** Data Lake en MinIO (S3) con zonas `raw` y `trusted` particionadas por año, compartido con el Proyecto 4 (apartado 05 «Zonas y particionado», práctica 06 «Despliegue de MinIO» y parte A de la práctica 07 «Data Lake de P1 y P4»). Usa `boto3`, `pandas` y `pyarrow`.
 
 ## Arquitectura
 
@@ -23,9 +24,19 @@ graph LR
     G2 --> V["Verificación<br/>etl/verificar_mongodb.py"]
     G2 --> H[Procesamiento / indicadores]
     H --> I[Dashboard]
+    C --> S["Subida a raw (Bloque 3)<br/>datalake/subir_raw.py"]
+    subgraph MINIO["MinIO · bucket datalake (compartido con el P4)"]
+        R[("raw/itaca/&lt;tabla&gt;/anyo=&lt;Anyo&gt;/<br/>&lt;tabla&gt;_&lt;fecha&gt;.json")]
+        T[("trusted/itaca/&lt;tabla&gt;/anyo=&lt;Anyo&gt;/<br/>part-00000.parquet")]
+        RF[("refined/itaca/…<br/>(Bloque 4, Spark)")]
+    end
+    S --> R
+    R --> GT["datalake/generar_trusted.py<br/>JSON → Parquet"]
+    GT --> T
+    T -.-> RF
 ```
 
-MongoDB y mongo-express se ejecutan en Docker con [`docker-compose.yml`](docker-compose.yml).
+MongoDB, mongo-express y MinIO se ejecutan en Docker con [`docker-compose.yml`](docker-compose.yml).
 
 ## Fuentes de datos
 
@@ -111,7 +122,7 @@ Se aplica a `alumnos.NIA` y a `calificaciones.alumno` con la misma función, y e
    Opcionalmente, `MONGO_USER` (por defecto `admin`) y `MONGO_HOST` (por defecto `localhost:27017`).
 2. Arrancar los contenedores:
    ```bash
-   docker compose up -d     # MongoDB 7 (puerto 27017) y mongo-express (http://localhost:8081)
+   docker compose up -d     # MongoDB 7 (puerto 27017), mongo-express (http://localhost:8081) y MinIO (Bloque 3)
    docker compose down      # parar; los datos se conservan en el volumen mongo-data
    ```
    Los dos servicios tienen `restart: unless-stopped`: si un contenedor se cae, Docker lo vuelve a arrancar.
@@ -279,6 +290,128 @@ Todos los mensajes van por `logging`. Los scripts terminan con código 0 si todo
 
 La agregación de nota media por grupo cruza `calificaciones` con `alumnos` por `nia + anyo`, no por curso: 1 992 calificaciones son de un curso en el que el alumno no tiene matrícula ese año (por ejemplo, módulos pendientes de 1º). Si el alumno tiene varias matrículas ese año, se toma la activa.
 
+## Data Lake en MinIO (Bloque 3)
+
+### Puesta en marcha
+
+1. Añadir a `.env` la contraseña de MinIO (mínimo 8 caracteres; la misma que en el P4). En [`.env.example`](.env.example) están las variables que hacen falta:
+   ```bash
+   MINIO_PASSWORD=<contraseña>
+   ```
+2. Arrancar MinIO y crear el bucket:
+   ```bash
+   docker compose up -d minio                                  # API S3 :9000, consola http://localhost:9001 (usuario admin)
+   docker compose run --rm mc admin info local                 # comprobar que responde
+   docker compose run --rm mc mb --ignore-existing local/datalake
+   docker compose run --rm mc mb --ignore-existing local/datalake/raw
+   ```
+3. Ejecutar, en este orden:
+   ```bash
+   python datalake/verificar_conexion.py    # práctica 06: lista buckets, escribe y lee raw/test/hola.txt
+   docker compose run --rm mc rm local/datalake/raw/test/hola.txt
+   python datalake/subir_raw.py --dry-run   # qué se subiría
+   python datalake/subir_raw.py             # data/raw → s3://datalake/raw/itaca/
+   python datalake/generar_trusted.py       # raw (desde MinIO) → s3://datalake/trusted/itaca/ en Parquet
+   docker compose run --rm mc tree local/datalake
+   ```
+
+**Un solo MinIO para el P1 y el P4.** El Data Lake es único: el contenedor (`bigdata-minio`), el volumen (`bigdata-minio-data`) y la red (`bigdata-net`) tienen nombre fijo y el servicio está definido igual en los dos `docker-compose.yml`. El P1 escribe en `raw/itaca/` y `trusted/itaca/`, y el P4 en `raw/urbano/`. Si MinIO ya se arrancó desde el otro proyecto, `docker compose up -d minio` da un conflicto de nombre: es lo esperado, porque ya está corriendo con los mismos datos. Compose avisa además de que la red y el volumen «no se crearon para este proyecto»; no se marcan como `external` para que cualquiera de los dos proyectos pueda crearlos si se arranca primero.
+
+**Cliente `mc`.** Se usa como servicio del compose (`profiles: ["herramientas"]`, no arranca con `up`). El alias `local` se define con la variable `MC_HOST_local`, que lee la contraseña de `.env`, así que no hace falta `mc alias set` y la contraseña no se guarda en ningún fichero. Para escribir los comandos como en el enunciado se puede definir en la shell `mc() { docker compose run --rm mc "$@"; }`.
+
+### Diseño de zonas y particionado (apartado 05, mini-ejercicio)
+
+Diseño para la tabla `calificaciones`. Las otras tres tablas siguen el mismo patrón:
+
+| Zona | Ruta en el bucket `datalake` | Formato | Partición | Quién la genera | Motivo |
+|---|---|---|---|---|---|
+| raw | `raw/itaca/calificaciones/anyo=2021/calificaciones_2026-11-18.json` | JSON, tal cual sale de la ingesta | `anyo` | `datalake/subir_raw.py` | Copia fiel e inmutable de la fuente: si cambia la lógica, se reprocesa desde aquí |
+| trusted | `trusted/itaca/calificaciones/anyo=2021/part-00000.parquet` | Parquet (snappy) | `anyo` | `datalake/generar_trusted.py` (ahora solo cambia el formato; la limpieza la hará Spark en el Bloque 4) | Misma granularidad que raw, en formato columnar y comprimido |
+| refined | `refined/itaca/nota_media_por_grupo_modulo/part-00000.parquet` | Parquet | ninguna (o `anyo` si crece) | Spark, Bloque 4 (solo diseño) | Agregado pequeño (un registro por grupo, módulo y año) para el dashboard; particionarlo daría ficheros diminutos |
+
+**Por qué `anyo`.** Los datos de ITACA son por curso académico y todas las consultas previstas (indicadores por curso, comparación entre años, nota media por grupo y módulo) filtran por curso. Con `anyo` Spark solo lee la carpeta del curso que se pide (*partition pruning*), y cada partición tiene un tamaño razonable (un fichero por tabla y año, de 14 KB a 6 MB en JSON).
+
+**Por qué no `fecha`.** El P4 sí particiona por `fecha=AAAA-MM-DD`, porque su recolector captura cada hora y sus consultas son diarias. En el P1 los datos llegan una vez por curso: particionar por fecha (de matrícula o de evaluación) repartiría cada curso en cientos de ficheros diminutos (*small files problem*) y no ayudaría a las consultas, que no filtran por día.
+
+**Valor de `anyo`.** Es el campo `Anyo` del propio dato, el año de inicio del curso que viene en la cabecera del XML: `anyo=2021` es el curso 2021-22 y `anyo=2025` el 2025-26. El apartado 05 escribe `anyo=2025-2026`, pero se ha preferido el valor del dato por dos motivos:
+
+- la partición coincide con la columna `Anyo` del Parquet, y el script comprueba que todos los registros del fichero la tienen igual y que cuadra con la carpeta del curso;
+- en el Bloque 4, Spark no distingue mayúsculas en los nombres de columna, así que la partición `anyo` y la columna `Anyo` se tratan como la misma. Con `anyo=2021-2022` tendrían valores distintos.
+
+**Árbol de zonas y particiones** (`docker compose run --rm mc tree local/datalake/raw/itaca local/datalake/trusted/itaca`, resumido):
+
+```
+datalake/
+├─ raw/
+│  ├─ itaca/                                   ← P1 (este proyecto)
+│  │  ├─ alumnos/        anyo=2021 … anyo=2025/alumnos_2026-11-18.json
+│  │  ├─ calificaciones/ anyo=2021 … anyo=2025/calificaciones_2026-11-18.json
+│  │  ├─ contenidos/     anyo=2021 … anyo=2025/contenidos_2026-11-18.json
+│  │  └─ cursos/         anyo=2021 … anyo=2025/cursos_2026-11-18.json
+│  └─ urbano/                                  ← P4 (particionado por fecha=AAAA-MM-DD)
+├─ trusted/
+│  └─ itaca/
+│     ├─ alumnos/        anyo=2021 … anyo=2025/part-00000.parquet
+│     ├─ calificaciones/ anyo=2021 … anyo=2025/part-00000.parquet
+│     ├─ contenidos/     anyo=2021 … anyo=2025/part-00000.parquet
+│     └─ cursos/         anyo=2021 … anyo=2025/part-00000.parquet
+└─ refined/                                    ← Bloque 4 (Spark)
+```
+
+### Scripts
+
+| Script | Práctica | Qué hace |
+|---|---|---|
+| [`datalake/comun.py`](datalake/comun.py) | — | Cliente boto3 (`endpoint_url`, usuario `admin`, contraseña de `.env`, `signature_version="s3v4"`, `region_name="us-east-1"`) y comprobación del bucket con mensajes claros |
+| [`datalake/verificar_conexion.py`](datalake/verificar_conexion.py) | 06 | Lista los buckets, escribe `raw/test/hola.txt` y lo lee de vuelta |
+| [`datalake/subir_raw.py`](datalake/subir_raw.py) | 07 A, paso 1 | Sube `data/raw/<curso>/<tabla>_<fecha>.json` a `raw/itaca/<tabla>/anyo=<Anyo>/` sin modificarlo (`upload_file`). Si el objeto ya está y es idéntico (tamaño y MD5), lo salta; si existe con otro contenido, **no lo sobrescribe**. Opción `--dry-run` |
+| [`datalake/generar_trusted.py`](datalake/generar_trusted.py) | 07 A, paso 2 | Lee cada JSON **desde la zona raw de MinIO**, lo convierte a Parquet con pandas + pyarrow y lo escribe en `trusted/itaca/<tabla>/anyo=<Anyo>/part-00000.parquet`. Sin limpieza. Relee cada Parquet para validarlo y saca la comparativa de tamaños. Repetirlo sobrescribe solo trusted |
+
+### Adaptaciones respecto al enunciado
+
+| Enunciado | Implementación | Motivo |
+|---|---|---|
+| Imagen `minio/minio:latest` | `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` | MinIO retiró `minio/minio` y `minio/mc` de Docker Hub en septiembre de 2026 y quay.io exige autenticación, así que `latest` ya no se puede descargar. `pgsty/minio` es el fork comunitario del mismo código (AGPLv3), con versión fijada; acepta las mismas variables (`MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`) y el mismo `command` |
+| `mc` instalado en el equipo y `mc alias set local …` | Servicio `mc` del compose (`pgsty/mc:RELEASE.2026-11-12T00-00-00Z`) con `MC_HOST_local` | El binario oficial ya no se puede descargar (dl.min.io responde 410). Así no se instala nada y la contraseña no queda guardada en `~/.mc` |
+| `anyo=2025-2026` (ejemplo del apartado 05) | `anyo=2025` (campo `Anyo` del dato) | Ver «Valor de `anyo`» |
+| Tablas `modulos`, `grupos` y `horas` en el árbol del apartado 05 | `alumnos`, `calificaciones`, `contenidos` y `cursos` | Son las cuatro tablas que genera la ingesta del Bloque 1 (paso 3 de la P1); `contenidos` hace el papel de `modulos` |
+| `calificaciones.parquet` (árbol del apartado 05) | `part-00000.parquet` | Es el nombre que usan Spark y el ejemplo del P4 en trusted; así el Bloque 4 puede escribir en las mismas rutas sin cambiar la convención |
+| Anonimizar en una zona posterior | Los datos ya llegan anonimizados a raw | El apartado 05 lo admite como excepción cuando los datos sensibles no pueden estar ni en raw. Es el caso del NIA y los datos personales del alumnado (corrección de la P1) |
+
+### Validación y tolerancia a errores
+
+Todos los scripts usan `logging`, capturan las excepciones concretas (`ClientError`, `ConnectionError` de botocore, `S3UploadFailedError`, `OSError`, `ValueError`/`JSONDecodeError`, `ArrowException`) y terminan con código 0 si todo fue bien, 1 si hubo cualquier error y 130 con Ctrl+C. Un fichero que falla se registra y se sigue con el resto.
+
+**Pruebas de fallo.** Se provocó cada fallo y se comprobaron el mensaje y el código de salida. Los que tocan datos se hicieron sobre una copia de `data/raw` en otra carpeta, nunca sobre los datos reales ni escribiendo en el bucket:
+
+| Caso | Cómo se provocó | Resultado |
+|---|---|---|
+| Falta la contraseña | Sin `MINIO_PASSWORD` en `.env` | «Falta MINIO_PASSWORD. Añádela a …/.env (ver .env.example)», código 1 |
+| Contraseña incorrecta | `MINIO_PASSWORD=incorrecta123` | «MinIO rechaza las credenciales: revisa MINIO_PASSWORD en .env», código 1 |
+| MinIO parado | `docker stop bigdata-minio` | «No se puede conectar con MinIO en http://localhost:9000. ¿Está arrancado? → docker compose up -d minio», código 1 (en `subir_raw.py` y en `generar_trusted.py`) |
+| MinIO inaccesible | `MINIO_ENDPOINT=http://localhost:9999` | El mismo mensaje, código 1 |
+| No hay datos de entrada | Carpeta `data/raw` inexistente | «No existe …/data/raw. Ejecuta antes la ingesta del Bloque 1», código 1 |
+| Fichero modificado con el mismo nombre que uno de raw | Copia de `cursos_2026-11-18.json` de 2025-26 con un valor cambiado | No se sobrescribe: «ya existe en raw con otro contenido. La zona raw es inmutable», código 1 |
+| JSON roto | `contenidos` cortado a 500 bytes | «no se sube: Expecting property name…»; se sigue con el resto, código 1 |
+| `Anyo` que no cuadra con la carpeta | `alumnos` de 2025-26 copiado en la carpeta 2024-25 | «Anyo=2025 no coincide con la carpeta del curso (2024)»; no se sube, código 1 |
+| Faltan tablas en un curso | Carpeta de curso con solo algunas tablas | Aviso con las tablas que faltan |
+| Fallo de MinIO a mitad de una subida | Simulado: `upload_file` lanza `S3UploadFailedError` | Se registra ese fichero y se sigue, código 1; no queda nada a medias en raw |
+| Fallo de pyarrow en una partición | Simulado: la conversión de `cursos anyo=2021` lanza `ArrowTypeError` | Se registra esa partición y se convierten las otras 4, código 1 |
+
+**Repetibilidad.** Si se repite `subir_raw.py`, salen 0 subidos y 20 saltados, con código 0: ni se duplica ni se sobrescribe nada. Si se repite `generar_trusted.py`, se sobrescriben los mismos 20 Parquet (siguen siendo 20 objetos) y raw no se toca.
+
+**Validación del resultado.**
+
+- Los 20 Parquet de trusted se compararon **valor a valor** con sus JSON de origen y son idénticos: mismas filas, mismas columnas y mismos valores, todos como texto.
+- `generar_trusted.py` relee cada Parquet de MinIO nada más escribirlo y comprueba sus filas y columnas.
+- `subir_raw.py` comprueba que todos los registros de un fichero tienen el mismo `Anyo` y que coincide con su carpeta.
+
+**Cadena completa y entorno.**
+
+- Ejecutada desde cero en orden (`verificar_conexion.py` → `subir_raw.py` → `generar_trusted.py`), los tres scripts terminan con código 0.
+- `requirements.txt` se instaló en un entorno virtual nuevo (Python 3.9.6) sin conflictos (`pip check`). Esta prueba destapó un error: `python-dateutil==3.0.0` chocaba con botocore, que exige una versión menor que la 3. Se corrigió fijando la 2.9.0.post0 y las dependencias de boto3.
+- El Bloque 2 sigue funcionando con la red nueva `bigdata-net`: `etl/verificar_mongodb.py` pasa 4 de 4 comprobaciones.
+
 ## Bitácora de prácticas
 
 ### Bloque 1 · P1: Ingesta de datos ITACA (XML)
@@ -384,3 +517,71 @@ Ejemplo de registro de `alumnos` (NIA anonimizado, sin datos personales):
 
 - Qué significan los códigos de evaluación distintos de `01`/`02` (FI, EX, FO, PO, P1…).
 - Si la nota 0 significa «no presentado». En la 2ª evaluación de 2025 son el 15 % de las notas. Si es así, habría que excluirlas de las medias.
+
+### Bloque 3 · Data Lake en MinIO (apartado 05, práctica 06 y práctica 07, parte A)
+
+**Proceso seguido**
+
+1. Diseño de zonas y particionado de `calificaciones` (mini-ejercicio del apartado 05). Ver «Diseño de zonas y particionado».
+2. Despliegue de MinIO en Docker (práctica 06) con volumen persistente y la contraseña en `.env`. Como la imagen del enunciado ya no existe, se usa el fork `pgsty/minio` con versión fijada (ver «Adaptaciones»).
+3. Creación del bucket `datalake` y verificación desde Python con `datalake/verificar_conexion.py`.
+4. Subida de la zona raw (`datalake/subir_raw.py`): 20 ficheros, 4 tablas × 5 cursos, particionados por `anyo`.
+5. Generación de la zona trusted en Parquet (`datalake/generar_trusted.py`), leyendo desde MinIO.
+6. Pruebas de idempotencia y de fallos (ver «Validación y tolerancia a errores»).
+
+**Data Lake desplegado.** Consola web de MinIO (http://localhost:9001) con el bucket `datalake` y el objeto de prueba de `verificar_conexion.py`, que después se borró con `mc rm`:
+
+![Bucket datalake en la consola de MinIO](docs/img/b3-minio-bucket.png)
+
+**Verificación de la conexión desde Python** (práctica 06): lista los buckets, escribe `raw/test/hola.txt` y lo lee de vuelta:
+
+![Salida de datalake/verificar_conexion.py](docs/img/b3-verificar-conexion.png)
+
+**Subida a raw.** Primera ejecución: 20 subidos. La segunda, en la captura, demuestra que se puede repetir sin duplicar ni sobrescribir: 0 subidos y 20 saltados.
+
+![Segunda ejecución de datalake/subir_raw.py](docs/img/b3-subir-raw.png)
+
+| Tabla | 2021 | 2022 | 2023 | 2024 | 2025 | Total registros |
+|---|---:|---:|---:|---:|---:|---:|
+| alumnos | 1 341 | 1 411 | 1 445 | 1 465 | 1 531 | 7 193 |
+| cursos | 70 | 71 | 68 | 94 | 110 | 413 |
+| contenidos | 265 | 278 | 260 | 372 | 513 | 1 688 |
+| calificaciones | 18 906 | 20 324 | 19 130 | 22 510 | 25 944 | 106 814 |
+
+**Zona trusted.** 20 Parquet, uno por tabla y año, con las mismas filas y columnas que el JSON:
+
+![Salida de datalake/generar_trusted.py](docs/img/b3-generar-trusted.png)
+
+**Árbol de las zonas del P1** (`docker compose run --rm mc tree local/datalake/raw/itaca local/datalake/trusted/itaca`): las cuatro tablas con sus cinco particiones `anyo=` en raw y en trusted. Las líneas verdes del principio son de `mc`, que crea su configuración en cada contenedor nuevo:
+
+![mc tree del Data Lake](docs/img/b3-mc-tree-p1.png)
+
+**Comparativa de tamaño raw (JSON) frente a trusted (Parquet)**, en bytes (salida de `generar_trusted.py`, coincide con `mc du --depth 3`):
+
+| Tabla | raw · JSON | trusted · Parquet | Reducción |
+|---|---:|---:|---:|
+| alumnos | 3 096 284 | 178 318 | −94,2 % |
+| cursos | 86 736 | 38 985 | −55,1 % |
+| contenidos | 353 844 | 65 313 | −81,5 % |
+| calificaciones | 25 481 376 | 400 889 | −98,4 % |
+| **Total** | **29 018 240** (27,7 MiB) | **683 505** (667 KiB) | **−97,6 %** |
+
+El Parquet ocupa unas 42 veces menos sin perder un solo dato. Hay tres motivos:
+
+- **El JSON repite los nombres de campo en cada registro** y lleva la sangría de `indent=2`. En `calificaciones` de 2025, los valores son solo el 17,5 % del fichero; el resto son nombres de campo, comillas y espacios. Parquet guarda el esquema una sola vez.
+- **Almacenamiento por columnas con codificación por diccionario y RLE.** Las columnas de `calificaciones` tienen muy pocos valores distintos: `Anyo` es constante, y `evaluacion`, `ensenanza`, `tipo_nota` y `curso` se repiten miles de veces. Parquet guarda cada valor distinto una vez y luego solo índices, y además comprime con snappy. Por eso es la tabla que más se reduce (−98,4 %).
+- **`cursos` es la que menos se reduce** (−55 %): tiene pocas filas (70–110 por año) y nombres de ciclo largos y casi todos distintos, así que el diccionario ayuda poco, y la cabecera y los metadatos de cada Parquet (unos pocos KB) pesan mucho en un fichero tan pequeño.
+
+En la práctica, Spark leerá en el Bloque 4 menos de 1 MB en lugar de casi 28 MB y, al ser columnar, solo las columnas que use.
+
+**Zona raw del P4 y tabla de huecos.** El mismo bucket guarda la zona `raw/urbano/` del Proyecto 4, particionada por `fecha=AAAA-MM-DD` (ver «Por qué no `fecha`»). La tabla de huecos de su recogida está en el README del P4: [bigdata-p4-valencia · Huecos de la recogida](https://github.com/DCast-Alu/bigdata-p4-valencia#huecos-de-la-recogida).
+
+**Decisiones tomadas**
+
+- **Imagen `pgsty/minio` con versión fijada** en lugar de `minio/minio:latest`, que ya no se puede descargar (ver «Adaptaciones»).
+- **`anyo=<Anyo>` (2021…2025)** en lugar de `anyo=2021-2022`, para que la partición coincida con la columna del dato.
+- **Un único MinIO compartido con el P4**: mismo contenedor, volumen, red y bucket, con un prefijo por proyecto (`itaca` y `urbano`).
+- **La zona raw no se sobrescribe nunca**: la idempotencia se comprueba con el tamaño y el MD5 (el ETag de MinIO, subiendo sin *multipart*). Si un fichero local cambia con el mismo nombre, se avisa y no se sube.
+- **trusted solo cambia el formato.** No se limpian duplicados, nulos ni tipos, como pide el enunciado: las columnas siguen siendo texto igual que en raw, y las 188 calificaciones huérfanas de 2023-24 siguen ahí. Eso lo hará Spark en el Bloque 4.
+- **Si una partición de raw tiene varias ingestas** (`<tabla>_<fecha>.json` con fechas distintas), `generar_trusted.py` usa la más reciente y lo avisa, para no duplicar filas en trusted. Ahora hay una sola por partición.
+- **Versionado del bucket desactivado**: el P4 regenera su registro y el P1 regenera trusted; con versionado se acumularían versiones de todo. La inmutabilidad de raw la garantizan los scripts.
