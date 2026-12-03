@@ -6,7 +6,7 @@ Este proyecto ingesta los datos académicos de ITACA (alumnado, cursos, módulos
 
 - **Bloque 1:** ingesta de los XML a JSON anonimizado. Está escrita en Python y solo usa la biblioteca estándar (`xml.etree.ElementTree`, `json`, `hashlib` y `logging`).
 - **Bloque 2:** carga de la zona raw en MongoDB y construcción de un modelo documental mixto, pensado para los indicadores del dashboard (apartado 04 «Modelado en MongoDB» y parte A de la práctica «Carga en MongoDB e InfluxDB»). Usa `pymongo`.
-- **Bloque 3:** Data Lake en MinIO (S3) con zonas `raw` y `trusted` particionadas por año, compartido con el Proyecto 4 (apartado 05 «Zonas y particionado», práctica 06 «Despliegue de MinIO» y parte A de la práctica 07 «Data Lake de P1 y P4»). Usa `boto3`, `pandas` y `pyarrow`.
+- **Bloque 3:** Data Lake en MinIO (S3) con zonas `raw` y `trusted` particionadas por año, compartido con el Proyecto 4 (apartado 05 «Zonas y particionado», práctica 06 «Despliegue de MinIO» y parte A de la práctica 07 «Data Lake de P1 y P4»). Usa `boto3`, `pandas` y `pyarrow`. Sobre él, un **lakehouse con Apache Iceberg**: la tabla `calificaciones` de trusted pasa a ser una tabla Iceberg con upsert, time travel y evolución de esquema (práctica 08 «Lakehouse con Iceberg»). Usa `pyiceberg` con un catálogo SQL (SQLite).
 
 ## Arquitectura
 
@@ -29,14 +29,18 @@ graph LR
         R[("raw/itaca/&lt;tabla&gt;/anyo=&lt;Anyo&gt;/<br/>&lt;tabla&gt;_&lt;fecha&gt;.json")]
         T[("trusted/itaca/&lt;tabla&gt;/anyo=&lt;Anyo&gt;/<br/>part-00000.parquet")]
         RF[("refined/itaca/…<br/>(Bloque 4, Spark)")]
+        LK[("lakehouse/itaca/calificaciones/<br/>data/*.parquet + metadata/<br/>(tabla Iceberg)")]
     end
     S --> R
     R --> GT["datalake/generar_trusted.py<br/>JSON → Parquet"]
     GT --> T
     T -.-> RF
+    T -->|"anyo=2025"| CT["Lakehouse (Bloque 3, práctica 08)<br/>lakehouse/crear_tabla.py<br/>corregir_nota.py · historial.py<br/>evolucionar_esquema.py"]
+    CT --> LK
+    CT <--> CAT[("Catálogo SQL<br/>lakehouse/catalogo.db<br/>(SQLite, local)")]
 ```
 
-MongoDB, mongo-express y MinIO se ejecutan en Docker con [`docker-compose.yml`](docker-compose.yml).
+MongoDB, mongo-express y MinIO se ejecutan en Docker con [`docker-compose.yml`](docker-compose.yml). El catálogo de Iceberg es un fichero SQLite local; los datos y metadatos de la tabla están en MinIO.
 
 ## Fuentes de datos
 
@@ -355,7 +359,9 @@ datalake/
 │     ├─ calificaciones/ anyo=2021 … anyo=2025/part-00000.parquet
 │     ├─ contenidos/     anyo=2021 … anyo=2025/part-00000.parquet
 │     └─ cursos/         anyo=2021 … anyo=2025/part-00000.parquet
-└─ refined/                                    ← Bloque 4 (Spark)
+├─ refined/                                    ← Bloque 4 (Spark)
+└─ lakehouse/
+   └─ itaca/calificaciones/  data/ + metadata/  ← tabla Iceberg (práctica 08)
 ```
 
 ### Scripts
@@ -411,6 +417,85 @@ Todos los scripts usan `logging`, capturan las excepciones concretas (`ClientErr
 - Ejecutada desde cero en orden (`verificar_conexion.py` → `subir_raw.py` → `generar_trusted.py`), los tres scripts terminan con código 0.
 - `requirements.txt` se instaló en un entorno virtual nuevo (Python 3.9.6) sin conflictos (`pip check`). Esta prueba destapó un error: `python-dateutil==3.0.0` chocaba con botocore, que exige una versión menor que la 3. Se corrigió fijando la 2.9.0.post0 y las dependencias de boto3.
 - El Bloque 2 sigue funcionando con la red nueva `bigdata-net`: `etl/verificar_mongodb.py` pasa 4 de 4 comprobaciones.
+
+## Lakehouse con Iceberg (Bloque 3, práctica 08)
+
+La tabla `calificaciones` del curso 2025-26 (`trusted/itaca/calificaciones/anyo=2025/`) se convierte en una tabla **Apache Iceberg**, `itaca.calificaciones`. Sobre ella se simula la corrección de una nota tras una reclamación (upsert), se recupera la nota anterior (time travel) y se añade una columna sin reescribir los datos (evolución de esquema).
+
+### Puesta en marcha
+
+Con MinIO arrancado y la zona trusted generada (ver «Data Lake en MinIO»):
+
+```bash
+pip install -r requirements.txt               # incluye pyiceberg[sql-sqlite,pyarrow]==0.10.0
+python lakehouse/catalogo.py                  # paso 1: catálogo y namespace itaca
+python lakehouse/crear_tabla.py               # paso 2: tabla desde el Parquet de trusted (snapshot inicial)
+python lakehouse/consultar.py                 # paso 3: calificaciones del alumno de la reclamación
+python lakehouse/corregir_nota.py             # paso 4: upsert 8 → 9
+python lakehouse/historial.py                 # paso 5: snapshots y time travel
+python lakehouse/evolucionar_esquema.py       # paso 6: columna revisada
+python lakehouse/crear_tabla.py --recrear     # para repetir la práctica desde cero
+```
+
+**Catálogo.** `SqlCatalog("itaca_catalog")` con `uri=sqlite:///lakehouse/catalogo.db` y `warehouse=s3://datalake/lakehouse/`. El SQLite solo guarda, por cada tabla, la ruta de su `metadata.json` actual; todo lo demás (esquema, snapshots, manifiestos y Parquet) está en MinIO:
+
+```
+datalake/lakehouse/itaca/calificaciones/
+├─ data/        Parquet de datos (el original y los que escribe cada cambio)
+└─ metadata/    NNNNN-<uuid>.metadata.json (una versión por cada cambio de la tabla),
+                snap-<id>-….avro (lista de manifiestos de cada snapshot) y <uuid>-mN.avro (manifiestos)
+```
+
+`catalogo.db` no se versiona (`.gitignore`): es un estado local, como el volumen de MinIO. Si se pierde, `crear_tabla.py --recrear` borra los ficheros de la tabla en `lakehouse/` y la vuelve a crear desde trusted. Es válido para practicar en local; en el Bloque 4 habrá que pasar a un catálogo compartido (REST o Hive Metastore) para que Spark vea la misma tabla.
+
+### Scripts
+
+| Script | Paso | Qué hace |
+|---|---|---|
+| [`lakehouse/catalogo.py`](lakehouse/catalogo.py) | 1 | Abre el catálogo y crea el namespace `itaca`. Antes comprueba MinIO con `datalake/comun.py`, para que «MinIO parado» o «contraseña mal» den un mensaje claro y no un error de red de pyarrow. Define la clave del upsert y la calificación que se corrige |
+| [`lakehouse/crear_tabla.py`](lakehouse/crear_tabla.py) | 2 | Lee el Parquet de trusted de MinIO, crea la tabla con su esquema y hace `append` (snapshot inicial). Comprueba que la tabla devuelve las mismas filas y columnas que el Parquet. Si la tabla ya tiene datos no los vuelve a añadir; `--recrear` empieza de cero |
+| [`lakehouse/consultar.py`](lakehouse/consultar.py) | 3 | `load_table` + `scan(row_filter=…)` con las calificaciones de un alumno (`--alumno`) en el snapshot actual o en otro (`--snapshot`) |
+| [`lakehouse/corregir_nota.py`](lakehouse/corregir_nota.py) | 4 | `upsert(correccion, join_cols=CLAVE)` de la calificación reclamada, de 8 a 9, con su `tipo_nota`. Comprueba antes que la clave es única y después que hay 1 fila actualizada, 0 insertadas y el mismo total |
+| [`lakehouse/historial.py`](lakehouse/historial.py) | 5 | Recorre `tabla.history()` con la operación y las cifras de cada snapshot, y consulta la calificación en el snapshot inicial (`scan(snapshot_id=…)`) y en el actual. Falla si la nota no ha cambiado |
+| [`lakehouse/evolucionar_esquema.py`](lakehouse/evolucionar_esquema.py) | 6 | `update_schema().add_column("revisada", BooleanType(), required=False)`. Mide el tiempo y comprueba que los ficheros de datos y el snapshot son los mismos antes y después, y que la columna sale nula |
+
+### Adaptaciones respecto al enunciado
+
+| Enunciado | Implementación | Motivo |
+|---|---|---|
+| Columnas `nia`, `anyo`, `curso`, `modulo`, `nota`, `evaluacion` | `alumno`, `Anyo`, `curso`, `contenido`, `nota_numerica`, `evaluacion` (+ `ensenanza`, `bloque_contenido`, `tipo_nota`) | Son las columnas reales de la exportación de ITACA que llevan raw y trusted desde el Bloque 1. `alumno` es el NIA seudonimizado y `contenido` hace el papel de `modulo` |
+| `join_cols=["nia", "anyo", "curso", "modulo", "evaluacion"]` | `["Anyo", "alumno", "curso", "contenido", "evaluacion"]` | La misma clave con los nombres reales |
+| Alumno `a1b2c3d4e5`, `2ºDAM`, `M07`, 1.ª evaluación, nota 8.5 → 9.0 | Alumno `867dc5ba44`, curso `3306170521`, módulo `028100`, evaluación `01`, nota `8` → `9` | El ejemplo del enunciado no existe en los datos. Se eligió una calificación real con un 8 en la 1.ª evaluación cuya clave es única. En ITACA las notas son enteras |
+| `nota` numérica (`9.0`) | `nota_numerica` como texto (`"9"`) | En trusted todas las columnas son texto (no se tipa hasta Spark, Bloque 4). Iceberg exige que la fila de corrección tenga el mismo esquema que la tabla |
+| Solo se cambia la nota | Se cambian `nota_numerica` y `tipo_nota` | `tipo_nota` es el código ITACA de la nota (146988244 = 8, 146988217 = 9). Si solo se cambiara la nota, la fila quedaría incoherente. El código se saca de los propios datos |
+| Partición `anyo=2025-2026`, fichero `calificaciones.parquet` | `anyo=2025/part-00000.parquet` | Es la convención de la zona trusted (ver «Data Lake → Adaptaciones») |
+| Descarga a `/tmp/calificaciones.parquet` | Se lee en memoria (`get_object` + `pa.BufferReader`) | No deja ficheros temporales y funciona igual en cualquier sistema |
+| `pip install "pyiceberg[sql-sqlite,pyarrow,s3fs]"` | `pyiceberg[sql-sqlite,pyarrow]==0.10.0`, sin `s3fs` | pyiceberg accede a S3 a través de pyarrow (`PyArrowFileIO`), así que `s3fs` no hace falta. Además, `s3fs` trae `aiobotocore`, que fija su propia versión de `botocore` y chocaría con la de `boto3` |
+| `create_table_if_not_exists` | `table_exists` → `load_table` o `create_table` | `create_table_if_not_exists` escribe un `metadata.json` antes de descubrir que la tabla existe, y deja un fichero huérfano en MinIO en cada ejecución (comprobado) |
+
+**Duplicados de trusted.** La clave `Anyo + alumno + curso + contenido + evaluacion` no es única en trusted: 494 filas de 2025-26 la comparten con otra, porque trusted aún no se limpia (Bloque 4). Un upsert sobre una clave repetida fundiría esas filas en una, así que `corregir_nota.py` se niega si la clave no identifica exactamente una fila. Cuando Spark quite los duplicados, la clave será única.
+
+### Validación y tolerancia a errores
+
+Igual que en el Data Lake: `logging`, excepciones concretas (`NoSuchTableError`, `CommitFailedException`, `ClientError`/`BotoCoreError` de MinIO, `OSError` de pyarrow y `SQLAlchemyError` del catálogo) y códigos de salida 0, 1 y 130.
+
+| Caso | Cómo se provocó | Resultado |
+|---|---|---|
+| Contraseña incorrecta | `MINIO_PASSWORD=incorrecta` en los cinco scripts | «MinIO rechaza las credenciales: revisa MINIO_PASSWORD en .env», código 1 |
+| MinIO parado | `docker stop bigdata-minio` | «No se puede conectar con MinIO en http://localhost:9000. ¿Está arrancado?», código 1 |
+| La tabla no existe | `catalogo.db` movido a otra carpeta | «No existe la tabla itaca.calificaciones. Créala con: python lakehouse/crear_tabla.py», código 1 (consultar, corregir, historial y esquema) |
+| No hay trusted de ese año | `crear_tabla.py --anyo 1999` | «No existe s3://datalake/trusted/…/anyo=1999/part-00000.parquet. Genera antes la zona trusted», código 1 |
+| Snapshot inexistente | `consultar.py --snapshot 123` | «La tabla no tiene el snapshot 123», código 1 |
+| Clave repetida en trusted | Corrección de una calificación duplicada (alumno `014ce3bf84`, módulo `0437`, evaluación `02`) | «La clave (…) tiene 2 filas en la tabla; tiene que ser exactamente 1», código 1, sin tocar la tabla |
+
+**Repetibilidad.**
+
+- Al repetir `crear_tabla.py`, no se vuelven a cargar las filas y avisa: «ya existe con 25944 filas… no se vuelve a cargar para no duplicar».
+- Al repetir `corregir_nota.py`, dice «La nota ya está corregida (9); no se hace nada» y no crea ningún snapshot.
+- Al repetir `evolucionar_esquema.py`, ve que la columna ya existe y solo comprueba.
+- La cadena completa desde cero (`crear_tabla.py --recrear` → `corregir_nota.py` → `historial.py` → `evolucionar_esquema.py`) termina con código 0.
+
+**Entorno.** `requirements.txt` (con pyiceberg y sus dependencias fijadas) se instaló en un entorno virtual nuevo con Python 3.9.6: `pip check` sin conflictos y `historial.py` con código 0.
 
 ## Bitácora de prácticas
 
@@ -585,3 +670,64 @@ En la práctica, Spark leerá en el Bloque 4 menos de 1 MB en lugar de casi 28 M
 - **trusted solo cambia el formato.** No se limpian duplicados, nulos ni tipos, como pide el enunciado: las columnas siguen siendo texto igual que en raw, y las 188 calificaciones huérfanas de 2023-24 siguen ahí. Eso lo hará Spark en el Bloque 4.
 - **Si una partición de raw tiene varias ingestas** (`<tabla>_<fecha>.json` con fechas distintas), `generar_trusted.py` usa la más reciente y lo avisa, para no duplicar filas en trusted. Ahora hay una sola por partición.
 - **Versionado del bucket desactivado**: el P4 regenera su registro y el P1 regenera trusted; con versionado se acumularían versiones de todo. La inmutabilidad de raw la garantizan los scripts.
+
+#### Lakehouse con Iceberg (práctica 08)
+
+**Proceso seguido**
+
+1. Catálogo SQL de pyiceberg (SQLite local) con el *warehouse* en `s3://datalake/lakehouse/` y namespace `itaca` (`lakehouse/catalogo.py`).
+2. Tabla `itaca.calificaciones` creada desde `trusted/itaca/calificaciones/anyo=2025/part-00000.parquet`: 25 944 filas y 9 columnas, todas texto (`lakehouse/crear_tabla.py`).
+3. Consulta de las 21 calificaciones del alumno de la reclamación (`lakehouse/consultar.py`).
+4. Corrección de la nota con un upsert: módulo `028100`, 1.ª evaluación, de 8 a 9 (`lakehouse/corregir_nota.py`).
+5. Historial de snapshots y time travel a la versión anterior (`lakehouse/historial.py`).
+6. Columna `revisada` añadida sin reescribir datos (`lakehouse/evolucionar_esquema.py`).
+7. Pruebas de fallo y de repetición (ver «Lakehouse → Validación y tolerancia a errores»).
+
+**Creación de la tabla.** El esquema se copia del Parquet de trusted y el `append` genera el snapshot inicial:
+
+![Salida de lakehouse/crear_tabla.py](docs/img/b3-iceberg-crear-tabla.png)
+
+**Corrección de la nota (upsert).** Una fila actualizada, ninguna insertada y el mismo total de filas:
+
+![Salida de lakehouse/corregir_nota.py](docs/img/b3-iceberg-corregir-nota.png)
+
+**Historial de snapshots** (salida de `historial.py`):
+
+| # | Snapshot | Operación | Filas añadidas / borradas | Ficheros de datos | Total |
+|---|---|---|---|---|---|
+| 0 | `8971310702581415387` | `append` (carga inicial) | +25 944 / −0 | +1 / −0 | 25 944 filas en 1 fichero |
+| 1 | `6614188370079059028` | `overwrite` (upsert, parte 1) | +25 943 / −25 944 | +1 / −1 | 25 943 filas en 1 fichero |
+| 2 | `3876437357567682216` | `append` (upsert, parte 2) | +1 / −0 | +1 / −0 | 25 944 filas en 2 ficheros |
+
+Un upsert de una sola fila genera **dos snapshots**. pyiceberg trabaja en modo *copy-on-write*: el `overwrite` reescribe el Parquet sin la fila antigua (25 943 filas) y el `append` añade un Parquet nuevo con la fila corregida. Los dos se confirman en la misma transacción, así que ningún lector ve nunca la tabla con 25 943 filas. El Parquet original no se borra: el snapshot 0 lo sigue usando, y por eso el time travel funciona. Hasta que se haga un `expire_snapshots`, el historial ocupa el espacio de las dos versiones (≈ 95 KB más).
+
+**Time travel: la nota antes y después de la corrección.** En el snapshot inicial es un 8 (`tipo_nota` 146988244) y en el actual, un 9 (146988217):
+
+![Time travel con lakehouse/historial.py](docs/img/b3-iceberg-historial.png)
+
+**Evolución de esquema.** La columna `revisada` se añade en 0,043 s. El snapshot actual y los dos ficheros de datos son los mismos antes y después: solo se ha escrito un `metadata.json` nuevo con el esquema ampliado. Las 25 944 filas devuelven `revisada` nula, porque sus Parquet no tienen esa columna e Iceberg relaciona las columnas por id de campo (`10: revisada`), no por posición:
+
+![Salida de lakehouse/evolucionar_esquema.py](docs/img/b3-iceberg-esquema.png)
+
+**Ficheros de la tabla en MinIO** (`docker compose run --rm mc tree --files local/datalake/lakehouse`): 3 Parquet en `data/` (el original, el reescrito sin la fila y el de la fila corregida) y en `metadata/` un `metadata.json` por cada cambio (creación, carga, upsert y esquema), con sus manifiestos. Las líneas verdes del principio son de `mc`, que crea su configuración en cada contenedor nuevo:
+
+![Ficheros de la tabla Iceberg en MinIO](docs/img/b3-iceberg-mc-tree.png)
+
+**Reflexión: el mismo caso solo con ficheros Parquet sueltos.** Corregir una nota en `trusted/itaca/calificaciones/anyo=2025/part-00000.parquet` sin Iceberg obligaría a:
+
+- **Reescribir el fichero entero a mano**: leer las 25 944 filas, cambiar una y volver a escribirlas. Es el mismo trabajo que hace el `overwrite` de Iceberg, pero sin ninguna garantía.
+- **Renunciar a la atomicidad.** Mientras se sobrescribe el objeto, un lector (Spark, el dashboard) puede leer el fichero viejo o fallar. Si la partición tuviera varios ficheros, podría ver una mezcla de versiones. Iceberg cambia de versión con un único puntero en el catálogo: o todo o nada.
+- **Montar la trazabilidad por nuestra cuenta.** Para saber cuál era la nota antes de la reclamación habría que copiar el fichero viejo con otro nombre (`part-00000_2026-12-03.parquet`…) y llevar un registro aparte de qué copia corresponde a cada cambio, cuándo y por qué. El versionado del bucket guardaría versiones de cada objeto, pero no de la tabla entera: con varios ficheros no sabríamos qué versiones de cada uno iban juntas. Iceberg da todo eso con `history()` y `scan(snapshot_id=…)`, con la fecha y la operación de cada cambio.
+- **Gestionar los cambios de esquema.** Añadir `revisada` supondría reescribir todos los Parquet con la columna nueva, o dejar ficheros con esquemas distintos y fiarse de que cada lector los fusione bien (`mergeSchema` en Spark). En Iceberg es un cambio de metadatos de milisegundos.
+- **Evitar choques entre procesos.** Si dos procesos corrigen notas a la vez, el último que escribe borra el cambio del otro sin avisar. Iceberg detecta el conflicto al confirmar (`CommitFailedException`) y el script lo captura.
+
+Con unos 25 000 registros, reescribir un fichero es barato. Lo que de verdad cuesta es la trazabilidad, la consistencia para los lectores y la gestión del esquema, y eso es justo lo que aporta la capa de tabla de Iceberg sobre los mismos Parquet.
+
+**Decisiones tomadas**
+
+- **Columnas y clave reales de ITACA** en lugar de las del ejemplo (ver «Lakehouse → Adaptaciones»), y una calificación real para la reclamación.
+- **Se corrige también `tipo_nota`**, que en ITACA codifica la nota.
+- **No se corrige una clave repetida**: trusted todavía tiene duplicados y un upsert los fundiría.
+- **Scripts idempotentes**: repetir `crear_tabla.py` no duplica filas, repetir `corregir_nota.py` no crea snapshots y `--recrear` deja la tabla como recién creada, sin ficheros huérfanos.
+- **El catálogo SQLite no se versiona**: se regenera desde trusted. En el Bloque 4 se pasará a un catálogo compartido para leer la misma tabla desde Spark.
+- **Solo el curso 2025-26**, como pide el enunciado. `crear_tabla.py --anyo` permite cargar otro año de trusted.
